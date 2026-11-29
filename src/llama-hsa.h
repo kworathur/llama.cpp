@@ -62,7 +62,8 @@ inline ggml_tensor * build_hsa_attention_reference(
     ggml_tensor * m_fa = ggml_reshape_4d(ctx,ggml_cast(ctx,selected_mask,GGML_TYPE_F16),keep,1,1,Hkv);
     ggml_tensor * out = ggml_flash_attn_ext(ctx,q_fa,k_fa,v_fa,m_fa,scale,0.f,0.f);
     ggml_prec_set_acc(out,GGML_PREC_F32);
-    return ggml_reshape_2d(ctx,ggml_cont(ctx,out),D*H*Hkv,1);
+    if (!ggml_is_contiguous(out)) out = ggml_cont(ctx,out);
+    return ggml_reshape_2d(ctx,out,D*H*Hkv,1);
 }
 
 // Fused selection avoids materializing signed keys and full-cache values.
@@ -108,5 +109,6 @@ inline ggml_tensor * build_hsa_attention(
     ggml_tensor * m_fa = ggml_view_4d(ctx,packed,keep,1,1,Hkv,keep*2,keep*2,keep*2,2*block_bytes);
     ggml_tensor * out = ggml_flash_attn_ext(ctx,q_fa,k_fa,v_fa,m_fa,scale,0.f,0.f);
     ggml_prec_set_acc(out,GGML_PREC_F32);
-    return ggml_reshape_2d(ctx,ggml_cont(ctx,out),D*H*Hkv,1);
+    if (!ggml_is_contiguous(out)) out = ggml_cont(ctx,out);
+    return ggml_reshape_2d(ctx,out,D*H*Hkv,1);
 }

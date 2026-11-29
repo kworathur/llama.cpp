@@ -1221,7 +1221,19 @@ kernel void kernel_hsa_gather(
     int i = group.y*a.N+group.x, row = order[rows[group.y*a.H+group.x]];
     int block = a.D*a.N*a.Hkv;
     if (tid == 0) out[2*block+i] = half(mask[row]);
-    for (int d = tid; d < a.D; d += 64) {
+    if (a.D%4==0) {
+        for (int d = 4*(int)tid; d < a.D; d += 256) {
+            if (!isfinite(mask[row])) {
+                *(device half4 *)(out+i*a.D+d) = half4(0.h);
+                *(device half4 *)(out+block+i*a.D+d) = half4(0.h);
+                continue;
+            }
+            device const char * pk = k + row*a.nb2 + group.y*a.nb1 + d*a.nb0;
+            device const char * pv = v + row*a.vb2 + group.y*a.vb1 + d*a.vb0;
+            *(device half4 *)(out+i*a.D+d) = a.k_f16 ? *(device const half4 *)pk : half4(*(device const float4 *)pk);
+            *(device half4 *)(out+block+i*a.D+d) = a.v_f16 ? *(device const half4 *)pv : half4(*(device const float4 *)pv);
+        }
+    } else for (int d = tid; d < a.D; d += 64) {
         if (!isfinite(mask[row])) {
             out[i*a.D+d] = half(0.f);
             out[block+i*a.D+d] = half(0.f);
@@ -1320,7 +1332,6 @@ kernel void kernel_hsa_select(
     for(uint i=k+tid;i<uint(a.D);i+=256) rows[i]=a.r-1;
 }
 
-
 kernel void kernel_hsa_bounds(
         constant ggml_metal_kargs_hsa & a,
         device const char * previous,
@@ -1376,7 +1387,9 @@ kernel void kernel_hsa_bounds_logits(
     bool update=a.r && count && (start+a.chunk>=a.N || !isfinite(mask[order[start+a.chunk]]));
     float dots[NH ? NH : 32];
     for(int h=0;h<H;++h) dots[h]=0.f;
+    // Match CPU mode8: score only top-r dims (sign!=0). Last-chunk bound updates stay full-D.
     if(count && a.D%4==0) for(int d=4*lane;d<a.D;d+=128) {
+        float4 sign=*(device const float4 *)(query+(kv*(H+1)+H)*a.D+d);
         uint64_t offset=kv*a.nb2+c*a.nb1+d*a.nb0;
         float4 hi,lo;
         if(update) {
@@ -1389,12 +1402,15 @@ kernel void kernel_hsa_bounds_logits(
             }
             if(a.k_f16) { *(device half4 *)(maximum+offset)=half4(hi);*(device half4 *)(minimum+offset)=half4(lo); }
             else { *(device float4 *)(maximum+offset)=hi;*(device float4 *)(minimum+offset)=lo; }
+        } else if(all(sign==0.f)) {
+            continue;
         } else {
             hi=a.k_f16 ? float4(*(device const half4 *)(maximum+offset)) : *(device const float4 *)(maximum+offset);
             lo=a.k_f16 ? float4(*(device const half4 *)(minimum+offset)) : *(device const float4 *)(minimum+offset);
         }
-        float4 sign=*(device const float4 *)(query+(kv*(H+1)+H)*a.D+d);
+        if(all(sign==0.f)) continue;
         float4 key=select(-lo,hi,sign>0.f);
+        key=select(float4(0.f),key,sign!=0.f);
         for(int h=0;h<H;++h) dots[h]+=dot(key,*(device const float4 *)(query+(kv*(H+1)+h)*a.D+d));
     }
     if(count && a.D%4!=0) for(int d=lane;d<a.D;d+=32) {
